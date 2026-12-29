@@ -743,6 +743,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
                           GST: {ord.company_name} ({ord.gstin})
                         </p>
                       )}
+                      {ord.notes && (
+                        <p className="mt-0.5 text-[11px] text-zinc-600 font-mono">
+                          Note: {ord.notes}
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">

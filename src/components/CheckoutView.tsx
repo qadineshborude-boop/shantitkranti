@@ -8,7 +8,12 @@ import {
   isValidIndianPhone,
   normalizeIndianPhone,
 } from '../lib/supabase';
-import { placeOrder } from '../services/storeService';
+import { loadRazorpayScript } from '../lib/razorpay';
+import {
+  createRazorpayOrder,
+  placeOrder,
+  verifyRazorpayPayment,
+} from '../services/storeService';
 import type {
   CartItem,
   Coupon,
@@ -160,7 +165,7 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
         company_name: companyName.trim(),
         gstin: gstin.trim().toUpperCase(),
         payment_method: paymentMethod,
-        payment_status: paymentMethod === 'COD' ? 'Pending' : 'Pending',
+        payment_status: 'Pending',
         order_status: hasCustomItems ? 'Pending Proof' : 'In Production',
         subtotal_inr: summary.subtotal,
         discount_inr: summary.discount,
@@ -171,8 +176,123 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
         items: orderItems,
         notes: notes.trim(),
       });
-      onToast('success', `Order ${created.order_number} placed successfully.`);
-      onOrderPlaced(created);
+
+      // Cash on Delivery finishes immediately
+      if (paymentMethod === 'COD') {
+        onToast('success', `Order ${created.order_number} placed (Cash on Delivery).`);
+        onOrderPlaced(created);
+        return;
+      }
+
+      // Online payment via Razorpay Checkout (UPI / GPay / PhonePe / Cards / NetBanking)
+      const sdkReady = await loadRazorpayScript();
+      if (!sdkReady || !window.Razorpay) {
+        onToast(
+          'info',
+          `Order ${created.order_number} saved as Pending. Could not load Razorpay — you can confirm payment on WhatsApp.`
+        );
+        onOrderPlaced(created);
+        return;
+      }
+
+      let rzpInit;
+      try {
+        rzpInit = await createRazorpayOrder(created.order_number);
+      } catch (initErr) {
+        onToast(
+          'error',
+          initErr instanceof Error
+            ? `Order ${created.order_number} saved as Pending. ${initErr.message}`
+            : `Order ${created.order_number} saved as Pending. Online payment could not start.`
+        );
+        onOrderPlaced(created);
+        return;
+      }
+
+      const contactDigits = created.customer_phone.replace(/\D/g, '');
+      const contact10 = contactDigits.length >= 10 ? contactDigits.slice(-10) : contactDigits;
+
+      await new Promise<void>((resolve) => {
+        const options = {
+          key: rzpInit.key_id,
+          order_id: rzpInit.razorpay_order_id,
+          amount: rzpInit.amount,
+          currency: rzpInit.currency,
+          name: settings.brand_name || 'Shantit Kranti',
+          description: `Order ${created.order_number}`,
+          image: `${window.location.origin}/assets/shantit-kranti-mark.png`,
+          prefill: {
+            name: created.customer_name,
+            email: created.customer_email || undefined,
+            contact: contact10 ? `+91${contact10}` : undefined,
+          },
+          theme: { color: '#D9480F' },
+          config:
+            paymentMethod === 'UPI'
+              ? {
+                  display: {
+                    blocks: {
+                      upi_first: {
+                        name: 'Pay via UPI / QR (Fastest)',
+                        instruments: [{ method: 'upi' }],
+                      },
+                    },
+                    sequence: ['block.upi_first'],
+                    preferences: { show_default_blocks: true },
+                  },
+                }
+              : undefined,
+          handler: async (res: {
+            razorpay_order_id: string;
+            razorpay_payment_id: string;
+            razorpay_signature: string;
+          }) => {
+            try {
+              const verified = await verifyRazorpayPayment({
+                order_number: created.order_number,
+                razorpay_order_id: res.razorpay_order_id,
+                razorpay_payment_id: res.razorpay_payment_id,
+                razorpay_signature: res.razorpay_signature,
+                payment_method: paymentMethod,
+              });
+              onToast('success', `Payment confirmed! Order ${created.order_number} is Paid.`);
+              onOrderPlaced({
+                ...created,
+                payment_status: verified.payment_status,
+                notes: [created.notes, `Razorpay ID: ${verified.razorpay_payment_id}`]
+                  .filter(Boolean)
+                  .join(' · '),
+              });
+            } catch (verErr) {
+              onToast(
+                'error',
+                verErr instanceof Error
+                  ? `Payment received, verification pending: ${verErr.message}`
+                  : 'Payment received, verification pending. Share your order ID on WhatsApp.'
+              );
+              onOrderPlaced(created);
+            } finally {
+              resolve();
+            }
+          },
+          modal: {
+            ondismiss: () => {
+              onToast(
+                'info',
+                `Payment cancelled — order ${created.order_number} is saved as Pending. You can complete payment via WhatsApp.`
+              );
+              onOrderPlaced(created);
+              resolve();
+            },
+          },
+        };
+
+        const rzp = new window.Razorpay!(options);
+        rzp.on('payment.failed', () => {
+          onToast('error', 'Payment failed in Razorpay. Please try UPI / another method or pay via WhatsApp.');
+        });
+        rzp.open();
+      });
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Could not place order.');
     } finally {
@@ -355,14 +475,14 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
               {[
                 {
                   id: 'UPI' as PaymentMethod,
-                  title: 'UPI / QR Prepaid',
-                  desc: 'Confirm order & pay via GPay/PhonePe link',
+                  title: 'UPI / QR (Razorpay)',
+                  desc: 'Pay instantly via GPay, PhonePe, Paytm or QR',
                   disabled: false,
                 },
                 {
                   id: 'RAZORPAY' as PaymentMethod,
                   title: 'Card / NetBanking',
-                  desc: 'Prepaid invoice sent for secure payment',
+                  desc: 'Secure Razorpay — Cards, NetBanking & Wallets',
                   disabled: false,
                 },
                 {
@@ -493,16 +613,18 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
             {submitting ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Placing Order...
+                {paymentMethod === 'COD' ? 'Placing Order...' : 'Opening Razorpay...'}
               </>
-            ) : (
+            ) : paymentMethod === 'COD' ? (
               `Place Order · ${formatINR(summary.total)}`
+            ) : (
+              `Pay Securely · ${formatINR(summary.total)}`
             )}
           </button>
 
           <p className="flex items-center gap-1.5 text-[11px] text-zinc-500">
             <ShieldCheck className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-            Order proof & payment confirmation link are shared directly on your +91 WhatsApp number.
+            Secured by Razorpay · Digital proof shared on your +91 WhatsApp number before printing.
           </p>
         </div>
       </form>
@@ -563,8 +685,14 @@ export const OrderSuccessView: React.FC<{
             </p>
           </div>
           <div>
-            <p className="text-[11px] text-zinc-500">Status</p>
-            <p className="mt-0.5 text-xs font-semibold text-orange-700">{order.order_status}</p>
+            <p className="text-[11px] text-zinc-500">Payment</p>
+            <p
+              className={`mt-0.5 text-xs font-semibold ${
+                order.payment_status === 'Paid' ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {order.payment_status} · {order.payment_method}
+            </p>
           </div>
           <div>
             <p className="text-[11px] text-zinc-500">Total</p>

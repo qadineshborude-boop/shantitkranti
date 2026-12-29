@@ -7,6 +7,7 @@ import type {
   Coupon,
   Order,
   OrderStatus,
+  PaymentMethod,
   PaymentStatus,
   Product,
   Profile,
@@ -738,4 +739,75 @@ export async function saveStoreSettings(settings: StoreSettings): Promise<StoreS
   return settings;
 }
 
+// =============================================================================
+// RAZORPAY PAYMENTS (via Supabase Edge Functions)
+// =============================================================================
+
+export interface RazorpayInitResult {
+  key_id: string;
+  razorpay_order_id: string;
+  amount: number;
+  currency: string;
+}
+
+export async function createRazorpayOrder(orderNumber: string): Promise<RazorpayInitResult> {
+  const supabase = getSupabase();
+  if (!supabase) {
+    throw new Error('Supabase is not configured for online payments.');
+  }
+  const { data, error } = await supabase.functions.invoke('create-razorpay-order', {
+    body: { order_number: orderNumber },
+  });
+  if (error) {
+    throw new Error(error.message || 'Could not initialize Razorpay checkout.');
+  }
+  const payload = data as Partial<RazorpayInitResult> & { error?: string };
+  if (payload?.error) {
+    throw new Error(payload.error);
+  }
+  if (!payload?.key_id || !payload?.razorpay_order_id || !payload?.amount) {
+    throw new Error('Incomplete Razorpay order response.');
+  }
+  return {
+    key_id: payload.key_id,
+    razorpay_order_id: payload.razorpay_order_id,
+    amount: payload.amount,
+    currency: payload.currency || 'INR',
+  };
+}
+
+export async function verifyRazorpayPayment(input: {
+  order_number: string;
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+  payment_method: PaymentMethod;
+}): Promise<{ verified: boolean; payment_status: PaymentStatus; razorpay_payment_id: string }> {
+  const supabase = getSupabase();
+  if (!supabase) {
+    throw new Error('Supabase is not configured.');
+  }
+  const { data, error } = await supabase.functions.invoke('verify-razorpay-payment', {
+    body: input,
+  });
+  if (error) {
+    throw new Error(error.message || 'Payment verification failed.');
+  }
+  const payload = data as {
+    verified?: boolean;
+    payment_status?: PaymentStatus;
+    razorpay_payment_id?: string;
+    error?: string;
+  };
+  if (payload?.error || !payload?.verified) {
+    throw new Error(payload?.error || 'Could not verify Razorpay payment.');
+  }
+  return {
+    verified: true,
+    payment_status: 'Paid',
+    razorpay_payment_id: payload.razorpay_payment_id || input.razorpay_payment_id,
+  };
+}
+
 export { isSupabaseConfigured, getErrorMessage };
+
