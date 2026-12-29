@@ -1,0 +1,6 @@
+{
+  "name": "Shantit Kranti",
+  "description": "Custom apparel, personalized gifts, and corporate gifting store with live preview customizer, instant checkout, and Supabase-powered admin portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
